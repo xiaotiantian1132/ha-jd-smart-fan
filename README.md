@@ -1,218 +1,210 @@
-# HA JD Smart 集成（风扇增强版）
+# JD Smart 风扇版 —— 小京鱼（gw.smart.jd.com）实战接入
 
-一个用于 Home Assistant 的京东智能云（JD Smart / api.smart.jd.com）集成。在原项目基础上**新增了对京东生态电风扇的支持**（如艾美特 FA18-AD16），并优化了从 iOS 设备提取登录凭证的流程。
-
-> 本项目是 [orangeboyChen/ha-jd-smart](https://github.com/orangeboyChen/ha-jd-smart) 的分支增强版本，遵循原项目 MIT 协议。核心贡献：风扇（设备类目 `102007`）平台支持 + iOS 免 root 提取 A2 凭证的实操方法。
-
----
-
-## 目录
-
-- [功能特性](#功能特性)
-- [支持设备](#支持设备)
-- [安装](#安装)
-- [获取凭证（关键步骤）](#获取凭证关键步骤)
-- [配置项字段说明](#配置项字段说明)
-- [风扇实体说明](#风扇实体说明)
-- [凭证的自动刷新与维护](#凭证的自动刷新与维护)
-- [安全说明](#安全说明)
-- [已知限制](#已知限制)
-- [致谢与许可](#致谢与许可)
+> **状态说明（2026-12-04）**：本仓库代码是 0.2.0 旧版（京东小家 / iOS A2 体系），**已停止维护，仅作存档**。
+> 当前实际可用方案是 [`L1yp/jd-smart`](https://github.com/L1yp/jd-smart) v0.4.0 + 小京鱼 App（Android）抓票。
+> 本 README 以**当前实测环境为准**，记录经真机验证的接入方法、参数获取与失效规律。旧代码请勿再用于新部署。
 
 ---
 
-## 功能特性
+## 结论速查
 
-- 通过京东智能云 API 读取设备列表、状态快照，下发控制指令（云端轮询）
-- **原项目支持**：空调（climate）、开关、选择、传感器实体
-- **本分支新增**：
-  - 电风扇（`fan`）实体：开关、风速（0–11 档映射为百分比）、7 种运行模式、左右摆头
-  - 从 iOS 设备（含巨魔/TrollStore 环境）的 App 日志中直接提取明文 A2 凭证，**无需 root、无需 Frida、无需模拟器**
-  - 配置时跳过首次 token 刷新，避免跨 App 刷新导致凭证错配
-
-## 支持设备
-
-| 设备类型 | 类目 ID | 实体平台 | 状态 |
-|---|---|---|---|
-| 空调 | `101001` | climate | 原项目支持 |
-| 电风扇（含艾美特 FA18-AD16 等） | `102007` | **fan（本分支新增）** | 已实测 |
-
-> 其他类目暂不支持。如果遇到未识别的设备，集成会在 HA 通知里给出类目 ID 和 stream 信息，欢迎提 issue 或 PR。
-
----
-
-## 安装
-
-### 方式一：手动安装（推荐）
-
-1. 确认 HA 版本 ≥ 2024.x（本分支在 **HA 2026.11** 上实测）。
-2. 通过 SSH / Samba / File Editor 将本仓库的 `custom_components/jd_smart/` 整个目录复制到 HA 配置目录下的 `custom_components/`：
-
-   ```
-   <HA 配置目录>/
-   └── custom_components/
-       └── jd_smart/          # ← 就是这个目录
-           ├── __init__.py
-           ├── api.py
-           ├── climate.py
-           ├── config_flow.py
-           ├── const.py
-           ├── coordinator.py
-           ├── entity.py
-           ├── fan.py
-           ├── manifest.json
-           ├── strings.json
-           ├── ...
-           └── translations/
-   ```
-
-3. **重启 Home Assistant**（新增/更换集成代码必须重启，reload 不会重新加载 Python 模块）。
-4. 在 HA：设置 → 设备与服务 → 添加集成 → 搜索 `JD Smart`。
-
-### 方式二：HACS（自定义仓库）
-
-1. HACS → 集成 → 右上角菜单 → 自定义仓库 → 添加本仓库地址（`https://github.com/xiaotiantian1132/ha-jd-smart-fan`），类型选 `Integration`。
-2. 在 HACS 中搜索并安装 `JD Smart (Fan Edition)`。
-3. 重启 HA，然后添加集成。
-
----
-
-## 获取凭证（关键步骤）
-
-集成的配置表单需要填写一组京东登录凭证。**A2（tgt）是核心**，网关只认它，网页端凭证（thor / pt_key 等）全部无效。下面给出两种获取方式，**推荐方式 A**。
-
-### 方式 A：从 iOS 设备日志提取（免 root，推荐）
-
-适用：手机上装有京东小家 App，并且能通过巨魔（TrollStore）等工具读取 App 的数据容器。
-
-原理：京东小家 iOS 版会把登录凭证和设备信息以**明文**打印到运行日志中（`Library/Caches/JDXJ_LOG/*.log`），日志属于 App 沙盒内文件，用带文件管理权限的工具即可导出。
-
-步骤：
-
-1. 在 iOS 手机上正常打开京东小家 App，确认已登录，并至少进入一次设备列表页（让日志写入凭证）。
-2. 用巨魔版文件管理器（如 Filza）进入京东小家的数据容器：
-   `/var/mobile/Containers/Data/Application/<UUID>/`
-   （可在巨魔的文件管理/应用列表中找到京东小家并直接跳转到容器）
-3. 找到目录 `Library/Caches/JDXJ_LOG/`，把里面的 `com.jd.iots 日期--时间.log` 导出/压缩后传到电脑。
-4. 在日志中搜索关键字 `tgt :`，会看到一段类似下面的记录：
-
-   ```
-   flutterCall:deviceInfo | callback:{
-     tgt : AAJ........(很长一串),
-     deviceId : xxxxxxxxxxxxxxxx,
-     platform : iPhone,
-     systemVersion : 16.1.1,
-     pin : jd_xxxxxxxx,
-     appVersion : 2.5.0,
-     baseUrl : https://api.smart.jd.com
-   }
-   ```
-
-5. 记下 `tgt`、`deviceId`、`pin`、`platform`、`systemVersion`、`appVersion`、`channel`（通常在同批日志的 URL 参数里，如 `channel=AppStore`）。
-6. 按下一节构造 `cookie`，填入 HA 配置表单。
-
-> 也可以用其他方式导出 App 容器（如 `shotbackups`、备份提取等），只要能拿到 `JDXJ_LOG` 日志即可。
-
-### 方式 B：Root 设备 + Frida hook（备选）
-
-适用于 Android 真机已 root 的情况：
-
-1. Root 设备安装京东小家 App 并登录。
-2. 用 Frida hook `WJLoginHelper.getA2()`，或直接读取 App 私有目录中的 `JDLoginInfo.plist` / 登录存储（其中 `a2` 字段通常是加密的，hook 拿到的是明文）。
-3. 拿到明文 A2 后按同样方式填写。
-
-> 注意：x86 模拟器（雷电、MuMu 等）因 houdini 转译层兼容性问题，可能无法启动该 App；建议用 ARM 真机。
-
----
-
-## 配置项字段说明
-
-添加集成时（设置 → 添加集成 → JD Smart）会要求填写以下字段：
-
-| 字段 | 含义 | 示例 / 获取方式 |
+| 项 | 正确做法 | 常见误区 |
 |---|---|---|
-| **Cookie** | 请求 Cookie，必须含 `wskey=<tgt>`，通常还带 `pin` / `pt_pin` / `pwdt_id` | `pin=<PIN>; pt_pin=<PIN>; pwdt_id=<PIN>; wskey=<TGT>` |
-| **TGT**（A2） | 核心登录令牌，网关据此鉴权，来自日志的 `tgt` | `AAJ...`（长字符串） |
-| **Pin** | 京东账号标识，来自日志的 `pin` | `jd_xxxxxx` |
-| **Device ID** | 一个设备标识（用于构造签名和请求参数），来自日志 `deviceId` | 32 位十六进制串 |
-| **Platform** | 平台，签名算法的组成部分 | iOS 填 `iPhone`；Android 填 `Android`（**必须与实际一致，否则 401**） |
-| **App Version** | App 版本号，签名组成部分 | 日志里的 `appVersion`，如 `2.5.0` |
-| **Device Model** | 机型，签名组成部分 | 日志里的 `hard_platform` 值（如 `iPhoneXX,X` / `PKR110`），按你设备实际值填 |
-| **Platform Version** | 系统版本，签名组成部分 | 如 `16.1.1` |
-| **Channel** | 渠道 | 如 `AppStore`；Android 常见 `76161171` |
-| **User Agent** | HTTP UA | 可留默认，或填日志中的真实 UA |
+| API 端点 | `gw.smart.jd.com` | `api.smart.jd.com` 用小京鱼 tgt 恒返回 `-4` |
+| 抓凭证 | **真机 + CA 证书 + 代理抓包，免 root** | 以为 Flutter 抓不到、必须 root + Frida（已证伪） |
+| `seg1` / `key` | **全局固定常量**，仓库已内置，不用抓 | 每次抓票都去找 key |
+| `tgt`（A2） | 每次 App 登录变；请求头 `tgt:` 明文 | 以为藏在私有目录 / 内存，必须 hook |
+| `device_md` | 每次请求实时算（含 `DAY_OF_YEAR`） | 写死导致次日失效 |
+| 参数配套 | tgt 与 device_id / 机型 / 版本 / 系统档**整组配套** | 交叉混填（虽能通但不稳） |
+| 自动续期 | **纯协议做不到** | 以为 `refreshA2` 能靠账号密码刷新 |
 
-**Cookie 的构造**（把上一步拿到的值代入）：
+---
+
+## 一、原理：tgt 在哪、为什么免 root
+
+小京鱼 App（`com.jd.smart`，Android）每次调用 `gw.smart.jd.com` 的业务接口时，都会把登录票据
+**明文放在 HTTP 请求头 `tgt:`** 里。这不是加密字段，也不需要读 App 私有目录或 hook 内存。
+
+所以正确路径是：**让代理解密 HTTPS → 直接读请求头**。
 
 ```
-pin=<PIN>; pt_pin=<PIN>; pwdt_id=<PIN>; wskey=<TGT>
+真机（Android）──WiFi 代理──> 电脑上的 mitmproxy / Reqable（装了 CA 证书）──> 京东云端
+                                   ↓
+                          请求头 tgt: AAJ...  ← 明文，直接抄
 ```
 
-其中 `<TGT>` 就是 `tgt` 字段的值。签名算法会绑定 `platform + app_version + device_model + platform_version + 年积日`，所以这四个字段必须与提取凭证时的 App 环境一致，**任意一个不对都会返回 `401 token invalid`**。
+**必须满足的两个条件**：
 
-提交后，集成会拉取设备列表让你勾选要接入的设备；本分支已支持风扇，可直接选择电风扇设备。
+1. 电脑上跑代理（mitmproxy / Reqable），监听 `0.0.0.0:8080`（或 Reqable 默认端口）。
+2. 真机安装该代理的 CA 证书（浏览器打开 `http://mitm.it` 下载安装，或在 Wi-Fi 高级设置里装）。
+   - Android 7+ 若 App 只信任系统证书，需把 CA 装进系统证书区（这一步可能需要 recovery / adb root）；
+   - 实测华为平板（MRX-AN19 / Android 12）装用户 CA 后代理即可解密，**未 root**。
 
 ---
 
-## 风扇实体说明
+## 二、真机免 root 抓票步骤（推荐，实测 30 分钟完成）
 
-接入后，每台电风扇会生成一个 `fan` 实体，命名格式为设备名（可在 HA 中改）。
+### 1. 电脑启动代理
 
-| 功能 | 对应 stream | 取值 / 说明 |
+mitmproxy 方案：
+
+```bash
+mitmdump -p 8080 --set block_global=false -s cap_tgt.py
+```
+
+`cap_tgt.py`（把带 tgt 的请求头追加到文件，本地留存）：
+
+```python
+from mitmproxy import http
+
+def request(flow: http.HTTPFlow) -> None:
+    tgt = flow.request.headers.get("tgt")
+    if not tgt:
+        return
+    with open("tgt_capture.txt", "a", encoding="utf-8") as f:
+        f.write(f"{flow.request.url}\n")
+        for k, v in flow.request.headers.items():
+            if k.lower() in ("tgt", "authorization", "app_identity",
+                             "content-type", "user-agent"):
+                f.write(f"  {k}: {v}\n")
+        f.write("\n")
+```
+
+Reqable 方案：本机装好 CA、开系统代理，抓包后在请求列表直接筛选 `gw.smart.jd.com`，
+点开任意一条「获取设备快照 / 家庭列表」请求，复制 `tgt` 头即可。
+
+### 2. 真机配置
+
+1. 手机/平板连上与电脑同一局域网的 Wi-Fi。
+2. Wi-Fi 高级设置 → 代理设为「手动」，主机名 = 电脑内网 IP，端口 = 8080。
+3. 浏览器打开 `http://mitm.it` → 下载安装 Android 证书（或 Reqable 提供的证书）。
+4. 确认系统设置里 CA 已启用（用户证书 / 系统证书视机型而定）。
+
+### 3. 触发请求、读取凭据
+
+1. 打开小京鱼 App，**正常登录**（这一步很关键：抓到的票必须来自登录后的会话）。
+2. 进入设备列表页，点开一台设备（让 App 发出 `getDeviceSnapshot_v1` 等请求）。
+3. 在代理里找到 `POST https://gw.smart.jd.com/c/service/...` 的请求，从请求头抄下：
+
+| 字段 | 位置 | 示例 |
 |---|---|---|
-| 开关 | `Power` | `0` 关 / `1` 开 |
-| 风速 | `Wind` | `0`–`11` 档，映射为 HA 的 0–100% 风速 |
-| 运行模式 | `Mode` | 7 种：`normal` 普通 / `smart` 智能 / `auto` 自动 / `sleep` 睡眠 / `soft` 柔和 / `cool` 冷房 / `silent` 静音 |
-| 左右摆头 | `Horizontal` | `0` 关 / `1` 开（作为 HA 的 oscillate） |
+| `tgt` | HTTP 头 `tgt:` | `AAJ...`（长串，**敏感，勿公开**） |
+| `seg1` | 头 `authorization: smart <seg1>:::...` 第一段 | 固定常量，见下 |
+| `device_id` | URL query `device_id=` | `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` |
+| `hard_platform` | URL query `hard_platform=` | 如 `MRX-AN19` |
+| `app_version` | URL query `app_version=` | 如 `7.3.0` |
+| `plat_version` | URL query `plat_version=` | 如 `12` |
+| `channel` | URL query `channel=` | `jd` |
+| `plat` | URL query `plat=` | `Android` |
 
-> 设备快照里通常还有 `Vertical`（上下摆头）、`HorizontalDivision`（摆幅 0–8）、`Timing`（定时）等 stream，本分支暂未全部暴露为实体，欢迎 PR 扩展。
+4. **整组配套**：这 5 个值（tgt + device_id + hard_platform + app_version + plat_version）
+   必须来自**同一次抓包、同一台设备**。交叉混填实测虽能通，但服务端按会话裁决，不推荐。
 
-状态更新：默认每 60 秒轮询一次快照；下发控制指令后会立即快速刷新状态。
+### 4. 固定常量（无需抓）
 
----
+所有账号、所有设备通用，仓库已内置：
 
-## 凭证的自动刷新与维护
+```
+seg1 = a188caaf009839ba200bb55bb8fa38407a595c2a
+key  = e685c8d1daa7e4dec8821a3df41c0b34a56db779
+channel = jd
+plat    = Android
+```
 
-- 集成内置 **A2 自动刷新**（调用京东 `wlogin` 的 `refreshA2`），token 过期时由 coordinator 自动续期并写回配置。
-- 但从京东小家 iOS App 提取的 A2 属于“跨 App”凭证，自动刷新路径**未在所有环境验证**。A2 有效期通常约 180 天。
-- 如果发现实体全部变为不可用 / 出现认证失败通知：
-  1. 按[方式 A](#方式-a从-ios-设备日志提取免-root推荐)重新从手机日志提取新的 `tgt`；
-  2. 在 HA：设置 → 设备与服务 → JD Smart → 重新配置，填入新的 Cookie 和 TGT；
-  3. 或使用集成提供的“刷新凭证”流程。
-
----
-
-## 安全说明
-
-- **凭证只存在你自己的 Home Assistant 配置中**，集成代码不会上传、不联网发送凭证到任何第三方。
-- 集成仅与官方域名 `api.smart.jd.com` / `wlogin.m.jd.com` 通信。
-- 本项目代码经过脱敏检查，**不含任何真实 tgt / pin / cookie / 设备号硬编码**。
-- 建议：不要把包含真实凭证的配置文件、日志、截图提交到 GitHub 或发到公开渠道；分享问题时请打码 `tgt`、`pin`、`cookie`、`device_id`。
-- 发布到 GitHub 前请按文末清单替换占位符，并再次全局搜索敏感串。
+`key` 是 `HmacSHA1` 密钥，签名用；它藏在 App 私有目录且每安装随机生成，
+但**同一套 g.w 业务接口的 key 是全局固定值**，无需每设备抓。
 
 ---
 
-## 已知限制
+## 三、签名算法（已验证）
 
-- 需联网（云端 API），不支持纯本地控制；断网时无法控制。
-- 只支持京东智能云生态中已适配的类目（空调 `101001`、电风扇 `102007`）。
-- 风扇的部分 stream（上下摆头、摆幅、定时）暂未做成实体。
-- 原项目的 climate 平台有 HA 2027.11 的 deprecated 属性警告（不影响当前使用，属上游待修复项）。
-- x86 安卓模拟器普遍无法运行京东小家 App，凭证提取建议用 ARM 真机（iOS 或 Android）。
+```
+device_md = md5("Android" + app_version + hard_platform + plat_version + ":" + DAY_OF_YEAR)
+seg2      = Base64( HmacSHA1( key, device_md + "postjson_body" + body + ts + seg1 + device_md ) )
+Authorization: smart <seg1>:::<seg2>:::<ts>
+```
+
+- `DAY_OF_YEAR` = 当天是当年第几天（Asia/Shanghai），**必须每次请求现算**。
+- `ts` = UTC+8 墙上时钟 + `Z` 后缀，例如 `2026-12-04T11:14:20.123Z`。
+- `body` = 紧凑 JSON，键序固定：`{"json":{"feed_id":<int>,"version":"2.0","digest":""}}`
+- 签名只覆盖 body，**不含 query**；所以 `device_id` 放 query 即可。
+
+> ⚠️ 关于 `DAY_OF_YEAR`：早期文档称「tgt 没变却次日失效」的根因是日期滚动。
+> 实测当前集成一直实时计算，仍会在特定条件下失效——真正原因是**重新登录顶号**或
+> **服务端会话回收**。日期滚动只是写死签名的插件会挂的原因，不是全部。
 
 ---
 
-## 如果你想 Fork 本仓库
+## 四、接口清单
 
-- 修改 `manifest.json` 里的 `codeowners` / `documentation` / `issue_tracker` 为你自己的仓库信息。
-- 提交前全局搜索 `AAJ`、`pin=`、`wskey`、`jd_` 等，确认没有把真实凭证提交进去。
-- 请保留原项目 MIT 声明与作者署名（见 LICENSE / 致谢）。
-- 也欢迎把风扇支持直接贡献给[原项目](https://github.com/orangeboyChen/ha-jd-smart)，让更多用户受益。
+全部走 `https://gw.smart.jd.com`，POST，携带上述头：
+
+```
+家庭列表   /s/service/getHousesAndRooms                    body: {}
+设备列表   /c/service/devmanager/v2/getDevicesAndCategory   body: {"houseId":"<id>"}
+状态快照   /c/service/integration/v1/getDeviceSnapshot_v1
+下发控制   /c/service/integration/v1/controlDevice_v1
+```
+
+快照 body：`{"json":{"feed_id":<int>,"version":"2.0","digest":""}}`
+
+返回 `{"status":0,...}` 即票据有效；`status=-4` 表示票据失效或端点/参数错配。
+
+---
+
+## 五、Home Assistant 部署
+
+1. 安装 [`L1yp/jd-smart`](https://github.com/L1yp/jd-smart) v0.4.0（HACS 自定义仓库或手动拷贝）。
+2. 设置 → 添加集成 → 搜索「JD Smart 小京鱼」。
+3. 填入第二节抓到的整组参数 + 固定常量。
+4. 设备发现后勾选风扇等实体，重启 HA。
+
+> 本仓库 0.2.0 旧代码走的是 `api.smart.jd.com` + iOS A2 体系，**不适用于小京鱼 tgt**，请勿混用。
+
+---
+
+## 六、票据寿命与失效规律（实测）
+
+| 失效类型 | 原因 | 应对 |
+|---|---|---|
+| 同设备重新登录顶号 | 在该设备重新登录 App → 服务端作废该设备的旧票 | 用新票更新 HA |
+| 会话自然回收 | 长时间无活动，服务端按会话裁决（实测约 21h 一例） | 重抓或换另一台设备的票 |
+| 参数错配 | 换了抓票设备却沿用旧参数档 | 整组一起换 |
+
+- 不同设备的票可**同时有效**：实测平板 + 模拟器两组 tgt 同时 `status=0`，
+  一台设备重登只顶掉该设备的票，不影响另一台。
+- 但样本时间尚短，不能保证长期互不影响；建议保持一组在用、一组应急。
+- `wj_sid_expire_time = 7776000000 ms = 90 天` 是 App 配置里的旁证，**不等于实测寿命**。
+
+**纯协议自动续期做不到**：登录请求 `applogin` 全程加密（非标准算法组合 + 密钥派生），
+登录链路有 jcap 滑块风控；即便破解密文，`refreshToken` 自身也有有效期，到期仍需账号密码重登。
+所以务实方案是：**票据真失效时，真机免 root 抓一次新票（30 分钟内可完成）**。
+
+---
+
+## 七、自检
+
+抓到新票后，先用命令行只读验证（不控制设备），确认所有参数配套：
+
+```bash
+python query_device.py --selftest     # 签名算法离线自检
+python query_device.py --tgt <新票> --device-id <id> --feed-id <feed>
+```
+
+`status=0` 且能读到 `Power/Wind/Mode` 等 stream，即可填进 HA。
+
+---
+
+## 安全
+
+- 集成本身不含任何密钥，凭据全部由用户自己填入。
+- **不要把真实 tgt / device_id / pin 提交到 GitHub 或发到公开渠道**；提 issue 时请打码。
+- 抓包文件 `tgt_capture.txt`、`*.db`、`jd_smart_secrets.json` 已加入 `.gitignore`。
 
 ---
 
 ## 致谢与许可
 
-- 基于 [orangeboyChen/ha-jd-smart](https://github.com/orangeboyChen/ha-jd-smart)（MIT License）改造，感谢原作者完成协议与签名算法的逆向。
-- 本项目同样以 MIT License 发布，详见 [LICENSE](LICENSE)。
-- 参考文章：[京东小家接入 Home Assistant 记录](https://post.smzdm.com/p/arz6n7nz/)（smzdm，48 小时逆向实战）。
+- 协议与签名算法逆向：感谢 [`L1yp/jd-smart`](https://github.com/L1yp/jd-smart) 作者。
+- 旧版基础：[`orangeboyChen/ha-jd-smart`](https://github.com/orangeboyChen/ha-jd-smart)（MIT）。
+- 本仓库保留 MIT License；旧代码仅作历史存档。
